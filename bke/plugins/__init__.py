@@ -1,0 +1,1 @@
+"""Plugin subsystem for vendor-specific BKE extensions."""
