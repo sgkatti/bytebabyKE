@@ -8,6 +8,7 @@ from typing import Any
 import pandas as pd
 
 from bke.config.settings import BKEConfig
+from bke.core.timestamp_parser import TimestampParser
 from bke.detector.schema import Schema
 from bke.knowledge.metrics import OpticalMetricCatalog
 from bke.models.canonical import KnowledgeObject, Location, MetricObservation, MetricValue
@@ -24,6 +25,7 @@ class CanonicalMapper:
         self.tokenizer = MetricTokenizer()
         self.classifier = MetricClassifier()
         self.catalog = OpticalMetricCatalog()
+        self.timestamp_parser = TimestampParser()
 
     def map(self, dataframe: pd.DataFrame, schema: Schema, config: BKEConfig) -> list[KnowledgeObject]:
         """Create canonical knowledge objects from the source DataFrame."""
@@ -33,7 +35,7 @@ class CanonicalMapper:
         records: list[KnowledgeObject] = []
         for _, row in dataframe.iterrows():
             raw_identifiers = self._extract_identifiers(row, schema.identifier_columns)
-            timestamp = self._extract_timestamp(row, schema.timestamp_column)
+            timestamp = self._extract_timestamp(row, schema.timestamp_column, config.vendor)
             location = Location(
                 node=raw_identifiers.get("node"),
                 slot=raw_identifiers.get("slot"),
@@ -44,6 +46,9 @@ class CanonicalMapper:
                 if pd.isna(raw_value):
                     continue
                 canonical_metric = self._map_metric(metric_name, raw_value, config)
+                # _map_metric returns None for non-numeric/missing tokens
+                if canonical_metric is None:
+                    continue
                 observation = MetricObservation(
                     metric=canonical_metric["metric"],
                     value=MetricValue(value=canonical_metric["value"], unit=canonical_metric.get("unit")),
@@ -65,21 +70,20 @@ class CanonicalMapper:
             if not pd.isna(row.get(column))
         }
 
-    def _extract_timestamp(self, row: pd.Series, timestamp_column: str | None) -> datetime | None:
+    def _extract_timestamp(
+        self, row: pd.Series, timestamp_column: str | None, vendor: str
+    ) -> datetime | None:
         if timestamp_column is None:
             return None
         value = row.get(timestamp_column)
         if pd.isna(value):
             return None
-        if isinstance(value, datetime):
-            return value
-        try:
-            return pd.to_datetime(value)
-        except (ValueError, TypeError):
+        parsed = self.timestamp_parser.parse(value, vendor)
+        if parsed is None:
             self.logger.warning("Unable to parse timestamp value: %s", value)
-            return None
+        return parsed
 
-    def _map_metric(self, raw_name: str, raw_value: Any, config: BKEConfig) -> dict[str, Any]:
+    def _map_metric(self, raw_name: str, raw_value: Any, config: BKEConfig) -> dict[str, Any] | None:
         tokens = self.tokenizer.tokenize(raw_name)
         confidence = self.classifier.score(tokens)
         canonical_key = self.classifier.classify(tokens)
@@ -91,6 +95,14 @@ class CanonicalMapper:
             metric_id = self.catalog.lookup(canonical_key)
             unit = self.catalog.unit(metric_id)
             confidence = float(confidence)
+
+        # Treat common non-numeric tokens as missing and skip the metric
+        if isinstance(raw_value, str):
+            token = raw_value.strip().upper()
+            missing_tokens = {"NS", "NA", "N/A", "ND", "NULL", "NONE", "-", "--", ""}
+            if token in missing_tokens:
+                self.logger.debug("Skipping non-numeric token for %s: %s", raw_name, raw_value)
+                return None
 
         try:
             value = float(raw_value)
